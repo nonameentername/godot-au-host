@@ -208,7 +208,17 @@ std::mutex g_registered_mutex;
 std::set<std::string> g_registered_component_keys;
 std::vector<void *> g_loaded_dlhandles;
 
-void register_component_bundle(const std::string &bundle_path) {
+std::string effective_custom_search_path(const std::string &search_path) {
+    if (!search_path.empty()) {
+        return search_path;
+    }
+    if (const char *env_path = std::getenv("AU_PATH"); env_path && env_path[0] != '\0') {
+        return env_path;
+    }
+    return {};
+}
+
+void register_component_bundle(const std::string &bundle_path, std::set<std::string> *out_uris) {
     const std::string plist_path = bundle_path + "/Contents/Info.plist";
     std::vector<uint8_t> plist_bytes;
     if (!read_file_bytes(plist_path, plist_bytes)) {
@@ -276,10 +286,14 @@ void register_component_bundle(const std::string &bundle_path) {
             continue;
         }
 
-        const std::string reg_key = binary_path + "|" + format_au_uri(desc);
+        const std::string uri = format_au_uri(desc);
+        const std::string reg_key = binary_path + "|" + uri;
         {
             std::lock_guard<std::mutex> lock(g_registered_mutex);
             if (g_registered_component_keys.count(reg_key) > 0) {
+                if (out_uris) {
+                    out_uris->insert(uri);
+                }
                 continue;
             }
         }
@@ -312,6 +326,9 @@ void register_component_bundle(const std::string &bundle_path) {
             g_registered_component_keys.insert(reg_key);
             g_loaded_dlhandles.push_back(dl_handle);
             dl_handle = nullptr; // Ownership transferred to process-lifetime list
+            if (out_uris) {
+                out_uris->insert(uri);
+            }
         }
     }
 
@@ -321,9 +338,9 @@ void register_component_bundle(const std::string &bundle_path) {
     CFRelease(plist);
 }
 
-void scan_directory_for_components(const std::string &dir_path) {
+void scan_directory_for_components(const std::string &dir_path, std::set<std::string> *out_uris) {
     if (ends_with_component(dir_path) && is_directory(dir_path)) {
-        register_component_bundle(dir_path);
+        register_component_bundle(dir_path, out_uris);
         return;
     }
 
@@ -337,11 +354,36 @@ void scan_directory_for_components(const std::string &dir_path) {
             continue;
         }
         const std::string full = dir_path + "/" + name;
-        if (ends_with_component(name) && is_directory(full)) {
-            register_component_bundle(full);
+        if (is_directory(full)) {
+            if (ends_with_component(name)) {
+                register_component_bundle(full, out_uris);
+            } else {
+                scan_directory_for_components(full, out_uris);
+            }
         }
     }
     closedir(dir);
+}
+
+std::set<std::string> collect_custom_component_uris(const std::string &custom_path) {
+    std::set<std::string> uris;
+    if (custom_path.empty()) {
+        return uris;
+    }
+    size_t start = 0;
+    while (start <= custom_path.size()) {
+        const size_t sep = custom_path.find(':', start);
+        const std::string part =
+            (sep == std::string::npos) ? custom_path.substr(start) : custom_path.substr(start, sep - start);
+        if (!part.empty()) {
+            scan_directory_for_components(part, &uris);
+        }
+        if (sep == std::string::npos) {
+            break;
+        }
+        start = sep + 1;
+    }
+    return uris;
 }
 
 bool is_midi_capable_type(OSType type) {
@@ -381,32 +423,20 @@ bool parse_au_uri(const std::string &uri, AudioComponentDescription &out_desc) {
 }
 
 void register_components_in_search_path(const std::string &search_path) {
-    auto register_colon_list = [](const std::string &list) {
-        if (list.empty()) {
-            return;
-        }
-        size_t start = 0;
-        while (start <= list.size()) {
-            const size_t sep = list.find(':', start);
-            const std::string part = (sep == std::string::npos) ? list.substr(start) : list.substr(start, sep - start);
-            if (!part.empty()) {
-                scan_directory_for_components(part);
-            }
-            if (sep == std::string::npos) {
-                break;
-            }
-            start = sep + 1;
-        }
-    };
-
-    register_colon_list(search_path);
-    if (const char *env_path = std::getenv("AU_PATH"); env_path && env_path[0] != '\0') {
-        register_colon_list(env_path);
+    const std::string custom_path = effective_custom_search_path(search_path);
+    if (!custom_path.empty()) {
+        collect_custom_component_uris(custom_path);
     }
 }
 
 std::vector<DiscoveredPlugin> scan_plugins(const std::string &search_path, bool include_names) {
-    register_components_in_search_path(search_path);
+    const std::string custom_path = effective_custom_search_path(search_path);
+    const bool isolated = !custom_path.empty();
+    const std::set<std::string> allowed_uris =
+        isolated ? collect_custom_component_uris(custom_path) : std::set<std::string>{};
+    if (isolated && allowed_uris.empty()) {
+        return {};
+    }
 
     const OSType types[] = {
         kAudioUnitType_MusicDevice, kAudioUnitType_Effect,        kAudioUnitType_MusicEffect,
@@ -427,6 +457,9 @@ std::vector<DiscoveredPlugin> scan_plugins(const std::string &search_path, bool 
                 continue;
             }
             const std::string uri = format_au_uri(full);
+            if (isolated && allowed_uris.count(uri) == 0) {
+                continue;
+            }
             if (!seen.insert(uri).second) {
                 continue;
             }
@@ -454,11 +487,17 @@ std::vector<DiscoveredPlugin> scan_plugins(const std::string &search_path, bool 
 }
 
 std::string resolve_plugin_name(const std::string &search_path, const std::string &uri) {
-    register_components_in_search_path(search_path);
-
     AudioComponentDescription desc{};
     if (!parse_au_uri(uri, desc)) {
         return {};
+    }
+
+    const std::string custom_path = effective_custom_search_path(search_path);
+    if (!custom_path.empty()) {
+        const std::set<std::string> allowed_uris = collect_custom_component_uris(custom_path);
+        if (allowed_uris.count(format_au_uri(desc)) == 0) {
+            return {};
+        }
     }
 
     AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
@@ -510,11 +549,19 @@ void AuInstance::unload_plugin() {
 
 bool AuInstance::load_plugin(const std::string &uri) {
     unload_plugin();
-    register_components_in_search_path(search_path);
 
     if (!parse_au_uri(uri, desc)) {
         std::fprintf(stderr, "AU: invalid URI '%s'\n", uri.c_str());
         return false;
+    }
+
+    const std::string custom_path = effective_custom_search_path(search_path);
+    if (!custom_path.empty()) {
+        const std::set<std::string> allowed_uris = collect_custom_component_uris(custom_path);
+        if (allowed_uris.count(format_au_uri(desc)) == 0) {
+            std::fprintf(stderr, "AU: component '%s' not found in configured search path\n", uri.c_str());
+            return false;
+        }
     }
 
     component = AudioComponentFindNext(nullptr, &desc);

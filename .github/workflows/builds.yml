@@ -116,6 +116,10 @@ jobs:
           for backend_dir in "build/macos/debug/backends" "addons/audio-plugin-host/bin/macos/backends"; do
             echo "=== Testing $backend_dir ==="
             "$CLI" --backends-dir "$backend_dir" --search-path "au=${TEST_DIR}" --list | grep -F "$PLUGIN_URI"
+            if "$CLI" --backends-dir "$backend_dir" --search-path "au=${TEST_DIR}" --list | grep -F "au://aufx/lpas/appl"; then
+              echo "ERROR: system AU should not be listed when --search-path is set"
+              exit 1
+            fi
             "$CLI" --backends-dir "$backend_dir" --list | grep -F "au://aufx/lpas/appl"
             "$CLI" --backends-dir "$backend_dir" --info "au://aufx/lpas/appl"
             "$CLI" --backends-dir "$backend_dir" --search-path "au=${TEST_DIR}" \
