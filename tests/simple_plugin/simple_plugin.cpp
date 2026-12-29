@@ -116,6 +116,12 @@ OSStatus simple_get_property_info(void *, AudioUnitPropertyID prop, AudioUnitSco
             return noErr;
         }
         return kAudioUnitErr_InvalidScope;
+    case kAudioUnitProperty_ClassInfo:
+        if (scope == kAudioUnitScope_Global) {
+            set_info(sizeof(CFPropertyListRef), true);
+            return noErr;
+        }
+        return kAudioUnitErr_InvalidScope;
     default:
         return kAudioUnitErr_InvalidProperty;
     }
@@ -226,6 +232,34 @@ OSStatus simple_get_property(void *self, AudioUnitPropertyID prop, AudioUnitScop
         *io_data_size = sizeof(AUPreset);
         return noErr;
     }
+    case kAudioUnitProperty_ClassInfo: {
+        if (scope != kAudioUnitScope_Global) {
+            return kAudioUnitErr_InvalidScope;
+        }
+        if (*io_data_size < sizeof(CFPropertyListRef)) {
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
+        CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                                &kCFTypeDictionaryValueCallBacks);
+        if (!dict) {
+            return kAudio_ParamError;
+        }
+        const float g = plug->gain;
+        CFNumberRef gain_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &g);
+        if (gain_num) {
+            CFDictionarySetValue(dict, CFSTR("gain"), gain_num);
+            CFRelease(gain_num);
+        }
+        const SInt32 ver = 0;
+        CFNumberRef ver_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ver);
+        if (ver_num) {
+            CFDictionarySetValue(dict, CFSTR(kAUPresetVersionKey), ver_num);
+            CFRelease(ver_num);
+        }
+        *static_cast<CFPropertyListRef *>(out_data) = dict;
+        *io_data_size = sizeof(CFPropertyListRef);
+        return noErr;
+    }
     default:
         return kAudioUnitErr_InvalidProperty;
     }
@@ -286,6 +320,24 @@ OSStatus simple_set_property(void *self, AudioUnitPropertyID prop, AudioUnitScop
             return noErr;
         }
         return kAudioUnitErr_InvalidPropertyValue;
+    }
+    case kAudioUnitProperty_ClassInfo: {
+        if (scope != kAudioUnitScope_Global || in_data_size < sizeof(CFPropertyListRef)) {
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
+        CFPropertyListRef plist = *static_cast<const CFPropertyListRef *>(in_data);
+        if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
+        CFDictionaryRef dict = static_cast<CFDictionaryRef>(plist);
+        CFNumberRef gain_num = static_cast<CFNumberRef>(CFDictionaryGetValue(dict, CFSTR("gain")));
+        if (gain_num && CFGetTypeID(gain_num) == CFNumberGetTypeID()) {
+            float g = plug->gain;
+            if (CFNumberGetValue(gain_num, kCFNumberFloat32Type, &g)) {
+                plug->gain = std::clamp(g, 0.0f, 1.0f);
+            }
+        }
+        return noErr;
     }
     default:
         return kAudioUnitErr_InvalidProperty;
