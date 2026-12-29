@@ -94,6 +94,16 @@ public:
 
     void dump_info() const;
 
+    bool get_state(std::vector<uint8_t> &out_data);
+    bool set_state(const uint8_t *data, size_t size);
+
+    int has_ui() const;
+    bool open_ui(const char *window_api, void *parent_window, const AudioPluginHostUiHostCallbacks *callbacks,
+                 int32_t *out_width, int32_t *out_height, int *out_resizable);
+    void resize_ui(int32_t width, int32_t height);
+    void poll_ui();
+    void close_ui();
+
 private:
     static OSStatus input_render_callback(void *in_ref_con, AudioUnitRenderActionFlags *io_action_flags,
                                           const AudioTimeStamp *in_time_stamp, UInt32 in_bus_number,
@@ -102,6 +112,7 @@ private:
     void query_buses();
     void query_parameters();
     void query_presets();
+    void refresh_parameter_values();
     void fill_param_info(int32_t index, const AuParam &p, AudioPluginHostParamInfo *out_info) const;
     void unload_plugin();
 
@@ -140,6 +151,13 @@ private:
     mutable std::mutex midi_mutex;
     std::deque<AudioPluginHostMidiEvent> midi_in_queue;
     std::deque<AudioPluginHostMidiEvent> midi_out_queue;
+
+    bool ui_open = false;
+    void *ui_factory = nullptr;
+    void *ui_view = nullptr;
+    int32_t last_ui_width = 0;
+    int32_t last_ui_height = 0;
+    AudioPluginHostUiHostCallbacks ui_callbacks{};
 };
 
 } // namespace au_backend

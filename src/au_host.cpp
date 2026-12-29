@@ -1,5 +1,6 @@
 #include "au_host.h"
 
+#include <CoreGraphics/CoreGraphics.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -9,6 +10,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fstream>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <set>
 #include <sys/stat.h>
 
@@ -526,6 +529,7 @@ AuInstance::~AuInstance() {
 }
 
 void AuInstance::unload_plugin() {
+    close_ui();
     deactivate();
     if (audio_unit) {
         if (render_callback_installed) {
@@ -1245,6 +1249,332 @@ void AuInstance::dump_info() const {
     std::printf("AU Component: %s (%s/%s/%s)\n", plugin_name.c_str(), ostype_to_printable(desc.componentType).c_str(),
                 ostype_to_printable(desc.componentSubType).c_str(),
                 ostype_to_printable(desc.componentManufacturer).c_str());
+}
+
+void AuInstance::refresh_parameter_values() {
+    if (!audio_unit) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(param_mutex);
+    for (auto &p : input_params) {
+        AudioUnitParameterValue val = p.current_value;
+        if (AudioUnitGetParameter(audio_unit, p.id, p.scope, p.element, &val) == noErr) {
+            p.current_value = val;
+        }
+    }
+    for (auto &p : output_params) {
+        AudioUnitParameterValue val = p.current_value;
+        if (AudioUnitGetParameter(audio_unit, p.id, p.scope, p.element, &val) == noErr) {
+            p.current_value = val;
+        }
+    }
+}
+
+bool AuInstance::get_state(std::vector<uint8_t> &out_data) {
+    out_data.clear();
+    if (!audio_unit) {
+        return false;
+    }
+
+    // Apply any queued parameter updates so state snapshots reflect recent set_input_parameter_value() calls.
+    std::vector<std::pair<int32_t, float>> pending;
+    {
+        std::lock_guard<std::mutex> lock(param_mutex);
+        pending.swap(pending_param_changes);
+    }
+    for (const auto &kv : pending) {
+        const int32_t idx = kv.first;
+        if (idx >= 0 && static_cast<size_t>(idx) < input_params.size()) {
+            const AuParam &p = input_params[static_cast<size_t>(idx)];
+            AudioUnitSetParameter(audio_unit, p.id, p.scope, p.element, kv.second, 0);
+        }
+    }
+
+    CFPropertyListRef plist = nullptr;
+    UInt32 size = sizeof(plist);
+    if (AudioUnitGetProperty(audio_unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &plist, &size) !=
+            noErr ||
+        plist == nullptr) {
+        return false;
+    }
+
+    CFDataRef data = CFPropertyListCreateData(kCFAllocatorDefault, plist, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+    CFRelease(plist);
+    if (!data) {
+        return false;
+    }
+
+    const CFIndex len = CFDataGetLength(data);
+    const UInt8 *bytes = CFDataGetBytePtr(data);
+    if (len > 0 && bytes != nullptr) {
+        out_data.assign(bytes, bytes + len);
+    }
+    CFRelease(data);
+    return !out_data.empty();
+}
+
+bool AuInstance::set_state(const uint8_t *data, size_t size) {
+    if (!audio_unit || data == nullptr || size == 0) {
+        return false;
+    }
+
+    CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, data, static_cast<CFIndex>(size));
+    if (!cf_data) {
+        return false;
+    }
+
+    CFPropertyListRef plist =
+        CFPropertyListCreateWithData(kCFAllocatorDefault, cf_data, kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(cf_data);
+    if (!plist) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(param_mutex);
+        pending_param_changes.clear();
+    }
+
+    const OSStatus st = AudioUnitSetProperty(audio_unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
+                                             &plist, sizeof(plist));
+    CFRelease(plist);
+    if (st != noErr) {
+        return false;
+    }
+
+    refresh_parameter_values();
+    return true;
+}
+
+namespace {
+
+CGRect nsview_get_frame(id view) {
+    SEL sel = sel_registerName("frame");
+#if defined(__x86_64__)
+    using Fn = void (*)(CGRect *, id, SEL);
+    CGRect rect{};
+    reinterpret_cast<Fn>(objc_msgSend_stret)(&rect, view, sel);
+    return rect;
+#else
+    using Fn = CGRect (*)(id, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(view, sel);
+#endif
+}
+
+void nsview_set_frame(id view, CGRect rect) {
+    using Fn = void (*)(id, SEL, CGRect);
+    reinterpret_cast<Fn>(objc_msgSend)(view, sel_registerName("setFrame:"), rect);
+}
+
+void nsview_set_frame_origin(id view, CGPoint origin) {
+    using Fn = void (*)(id, SEL, CGPoint);
+    reinterpret_cast<Fn>(objc_msgSend)(view, sel_registerName("setFrameOrigin:"), origin);
+}
+
+} // namespace
+
+int AuInstance::has_ui() const {
+    if (!audio_unit) {
+        return AUDIO_PLUGIN_HOST_UI_NONE;
+    }
+    UInt32 data_size = 0;
+    Boolean writable = false;
+    if (AudioUnitGetPropertyInfo(audio_unit, kAudioUnitProperty_CocoaUI, kAudioUnitScope_Global, 0, &data_size,
+                                 &writable) == noErr &&
+        data_size >= sizeof(AudioUnitCocoaViewInfo)) {
+        return AUDIO_PLUGIN_HOST_UI_EMBEDDED;
+    }
+    return AUDIO_PLUGIN_HOST_UI_NONE;
+}
+
+bool AuInstance::open_ui(const char *window_api, void *parent_window, const AudioPluginHostUiHostCallbacks *callbacks,
+                         int32_t *out_width, int32_t *out_height, int *out_resizable) {
+    if (!audio_unit || parent_window == nullptr) {
+        return false;
+    }
+    if (window_api != nullptr && std::strcmp(window_api, "cocoa") != 0) {
+        return false;
+    }
+    if (ui_open) {
+        close_ui();
+    }
+
+    UInt32 data_size = 0;
+    Boolean writable = false;
+    if (AudioUnitGetPropertyInfo(audio_unit, kAudioUnitProperty_CocoaUI, kAudioUnitScope_Global, 0, &data_size,
+                                 &writable) != noErr ||
+        data_size < sizeof(AudioUnitCocoaViewInfo)) {
+        return false;
+    }
+
+    std::vector<uint8_t> info_buf(data_size, 0);
+    if (AudioUnitGetProperty(audio_unit, kAudioUnitProperty_CocoaUI, kAudioUnitScope_Global, 0, info_buf.data(),
+                             &data_size) != noErr ||
+        data_size < sizeof(AudioUnitCocoaViewInfo)) {
+        return false;
+    }
+
+    const auto *view_info = reinterpret_cast<const AudioUnitCocoaViewInfo *>(info_buf.data());
+    const size_t num_classes = (data_size - offsetof(AudioUnitCocoaViewInfo, mCocoaAUViewClass)) / sizeof(CFStringRef);
+    CFURLRef bundle_url = view_info->mCocoaAUViewBundleLocation;
+    CFStringRef primary_class = (num_classes > 0) ? view_info->mCocoaAUViewClass[0] : nullptr;
+
+    auto release_cocoa_info = [&]() {
+        if (bundle_url) {
+            CFRelease(bundle_url);
+        }
+        for (size_t i = 0; i < num_classes; ++i) {
+            if (view_info->mCocoaAUViewClass[i]) {
+                CFRelease(view_info->mCocoaAUViewClass[i]);
+            }
+        }
+    };
+
+    if (!bundle_url || !primary_class) {
+        release_cocoa_info();
+        return false;
+    }
+
+    using IdFromIdFn = id (*)(id, SEL, id);
+    using ClassFromIdFn = Class (*)(id, SEL, id);
+    using IdNoArgFn = id (*)(id, SEL);
+    using BoolFromSelFn = BOOL (*)(id, SEL, SEL);
+    using UiViewFn = id (*)(id, SEL, AudioUnit, CGSize);
+    using VoidFromIdFn = void (*)(id, SEL, id);
+    using VoidNoArgFn = void (*)(id, SEL);
+    using UIntNoArgFn = unsigned long (*)(id, SEL);
+
+    id nsbundle_cls = reinterpret_cast<id>(objc_getClass("NSBundle"));
+    if (!nsbundle_cls) {
+        release_cocoa_info();
+        return false;
+    }
+    id bundle = reinterpret_cast<IdFromIdFn>(objc_msgSend)(
+        nsbundle_cls, sel_registerName("bundleWithURL:"),
+        static_cast<id>(const_cast<void *>(static_cast<const void *>(bundle_url))));
+    if (!bundle) {
+        release_cocoa_info();
+        return false;
+    }
+
+    Class factory_cls = reinterpret_cast<ClassFromIdFn>(objc_msgSend)(
+        bundle, sel_registerName("classNamed:"),
+        static_cast<id>(const_cast<void *>(static_cast<const void *>(primary_class))));
+    release_cocoa_info();
+    if (!factory_cls) {
+        return false;
+    }
+
+    id factory_alloc =
+        reinterpret_cast<IdNoArgFn>(objc_msgSend)(reinterpret_cast<id>(factory_cls), sel_registerName("alloc"));
+    id factory =
+        factory_alloc ? reinterpret_cast<IdNoArgFn>(objc_msgSend)(factory_alloc, sel_registerName("init")) : nullptr;
+    if (!factory) {
+        return false;
+    }
+
+    SEL ui_sel = sel_registerName("uiViewForAudioUnit:withSize:");
+    if (!reinterpret_cast<BoolFromSelFn>(objc_msgSend)(factory, sel_registerName("respondsToSelector:"), ui_sel)) {
+        reinterpret_cast<VoidNoArgFn>(objc_msgSend)(factory, sel_registerName("release"));
+        return false;
+    }
+
+    id view = reinterpret_cast<UiViewFn>(objc_msgSend)(factory, ui_sel, audio_unit, CGSizeMake(640.0, 480.0));
+    if (!view) {
+        reinterpret_cast<VoidNoArgFn>(objc_msgSend)(factory, sel_registerName("release"));
+        return false;
+    }
+
+    reinterpret_cast<IdNoArgFn>(objc_msgSend)(view, sel_registerName("retain"));
+
+    CGRect frame = nsview_get_frame(view);
+    int32_t width = (frame.size.width > 1.0) ? static_cast<int32_t>(std::lround(frame.size.width)) : 640;
+    int32_t height = (frame.size.height > 1.0) ? static_cast<int32_t>(std::lround(frame.size.height)) : 480;
+    if (frame.size.width <= 1.0 || frame.size.height <= 1.0) {
+        nsview_set_frame(view, CGRectMake(0.0, 0.0, static_cast<double>(width), static_cast<double>(height)));
+    } else {
+        nsview_set_frame_origin(view, CGPointMake(0.0, 0.0));
+    }
+
+    id parent_view = static_cast<id>(parent_window);
+    reinterpret_cast<VoidFromIdFn>(objc_msgSend)(parent_view, sel_registerName("addSubview:"), view);
+
+    const unsigned long mask = reinterpret_cast<UIntNoArgFn>(objc_msgSend)(view, sel_registerName("autoresizingMask"));
+    const bool resizable = (mask != 0ul);
+
+    if (callbacks != nullptr) {
+        ui_callbacks = *callbacks;
+    } else {
+        std::memset(&ui_callbacks, 0, sizeof(ui_callbacks));
+    }
+
+    ui_factory = factory;
+    ui_view = view;
+    last_ui_width = width;
+    last_ui_height = height;
+    ui_open = true;
+
+    if (out_width != nullptr) {
+        *out_width = width;
+    }
+    if (out_height != nullptr) {
+        *out_height = height;
+    }
+    if (out_resizable != nullptr) {
+        *out_resizable = resizable ? 1 : 0;
+    }
+    return true;
+}
+
+void AuInstance::resize_ui(int32_t width, int32_t height) {
+    if (!ui_open || !ui_view) {
+        return;
+    }
+    const int32_t w = width > 0 ? width : 1;
+    const int32_t h = height > 0 ? height : 1;
+    nsview_set_frame(static_cast<id>(ui_view), CGRectMake(0.0, 0.0, static_cast<double>(w), static_cast<double>(h)));
+    last_ui_width = w;
+    last_ui_height = h;
+}
+
+void AuInstance::poll_ui() {
+    if (!ui_open || !ui_view) {
+        return;
+    }
+    CGRect frame = nsview_get_frame(static_cast<id>(ui_view));
+    const int32_t w = static_cast<int32_t>(std::lround(frame.size.width));
+    const int32_t h = static_cast<int32_t>(std::lround(frame.size.height));
+    if (w > 0 && h > 0 && (w != last_ui_width || h != last_ui_height)) {
+        last_ui_width = w;
+        last_ui_height = h;
+        if (ui_callbacks.request_resize) {
+            ui_callbacks.request_resize(ui_callbacks.host_data, w, h);
+        }
+    }
+}
+
+void AuInstance::close_ui() {
+    if (!ui_open && !ui_view && !ui_factory) {
+        return;
+    }
+    ui_open = false;
+
+    using VoidNoArgFn = void (*)(id, SEL);
+    if (ui_view) {
+        id view = static_cast<id>(ui_view);
+        reinterpret_cast<VoidNoArgFn>(objc_msgSend)(view, sel_registerName("removeFromSuperview"));
+        reinterpret_cast<VoidNoArgFn>(objc_msgSend)(view, sel_registerName("release"));
+        ui_view = nullptr;
+    }
+    if (ui_factory) {
+        id factory = static_cast<id>(ui_factory);
+        reinterpret_cast<VoidNoArgFn>(objc_msgSend)(factory, sel_registerName("release"));
+        ui_factory = nullptr;
+    }
+    last_ui_width = 0;
+    last_ui_height = 0;
+    std::memset(&ui_callbacks, 0, sizeof(ui_callbacks));
+    refresh_parameter_values();
 }
 
 } // namespace au_backend

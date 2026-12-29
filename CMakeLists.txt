@@ -70,6 +70,9 @@ target_link_libraries(audio_plugin_host_au PRIVATE
     audio-plugin-host::backend-headers
     "-framework AudioToolbox"
     "-framework CoreFoundation"
+    "-framework CoreGraphics"
+    "-framework AppKit"
+    objc
 )
 
 if(AU_HOST_BUILD_TESTS)
